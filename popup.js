@@ -16,8 +16,10 @@ const I18N = {
     btnSkipAll: 'Complete All Video & Reading',
     btnSkipAllDiscussions: 'Complete All Discussions',
     btnAutoReview: 'Auto Grade Peer Review',
+    btnAutoQuiz: 'AI Auto-Answer Quiz',
     processingCurrent: 'Completing...',
     processingReview: 'Grading peer review...',
+    processingQuiz: 'AI answering quiz...',
     processingDiscussion: 'Posting discussion...',
     successCurrent: 'Lesson completed successfully.',
     successLecture: 'Video completed successfully.',
@@ -63,7 +65,7 @@ const I18N = {
     notLoggedIn: 'Please sign in to Coursera first.',
     noItemsFound: 'No eligible lessons found in this course.',
     unknownError: 'An error occurred. Check Console (F12).',
-    settingsTitle: 'AI Settings (Gemini / GPT / Groq)',
+    settingsTitle: 'AI Settings (Gemini / GPT / Groq / NVIDIA)',
     apiKeyLabel: 'API Key',
     apiKeySave: 'Save',
     apiKeySaved: 'API key saved successfully!',
@@ -103,8 +105,10 @@ const I18N = {
     btnSkipAll: 'Hoàn thành toàn bộ Video & Reading',
     btnSkipAllDiscussions: 'Hoàn thành toàn bộ Discussion',
     btnAutoReview: 'Tự động chấm bài bạn học',
+    btnAutoQuiz: 'AI Làm Quiz Tự Động',
     processingCurrent: 'Đang xử lý...',
     processingReview: 'Đang tự động chấm bài...',
+    processingQuiz: 'AI đang giải quiz...',
     processingDiscussion: 'Đang đăng câu trả lời...',
     successCurrent: 'Đã hoàn thành bài học.',
     successLecture: 'Video đã hoàn thành.',
@@ -150,7 +154,7 @@ const I18N = {
     notLoggedIn: 'Vui lòng đăng nhập Coursera trước.',
     noItemsFound: 'Không tìm thấy bài học phù hợp trong khóa học.',
     unknownError: 'Đã xảy ra lỗi. Kiểm tra Console (F12).',
-    settingsTitle: 'Cài đặt AI (Gemini / GPT / Groq)',
+    settingsTitle: 'Cài đặt AI (Gemini / GPT / Groq / NVIDIA)',
     apiKeyLabel: 'API Key',
     apiKeySave: 'Lưu',
     apiKeySaved: 'Đã lưu API key thành công!',
@@ -205,15 +209,25 @@ const AI_PROVIDERS = {
     hintVi: 'Lấy key siêu tốc, miễn phí tại GroqCloud (console.groq.com)',
     hintEn: 'Get a free, ultra-fast key at GroqCloud (console.groq.com)',
   },
+  nvidia: {
+    id: 'nvidia',
+    name: 'NVIDIA NIM',
+    placeholder: 'nvapi-...',
+    labelVi: 'NVIDIA NIM API Key',
+    labelEn: 'NVIDIA NIM API Key',
+    hintVi: 'Lấy key miễn phí tại NVIDIA Build (build.nvidia.com)',
+    hintEn: 'Get a free key at NVIDIA Build (build.nvidia.com)',
+  },
 };
 
-let currentPopupProvider = 'gemini';
+let currentPopupProvider = null;
 
 const TYPE_CONFIG = {
   course: { en: 'Course Overview', vi: 'Trang khóa học' },
   lecture: { en: 'Video Lecture', vi: 'Bài giảng Video' },
   supplement: { en: 'Reading Material', vi: 'Tài liệu Đọc' },
   quiz: { en: 'Quiz Assessment', vi: 'Bài kiểm tra (Quiz)' },
+  gradedQuiz: { en: 'Graded Quiz (AI)', vi: 'Graded Quiz (AI)' },
   programming: { en: 'Programming Lab', vi: 'Bài tập Thực hành' },
   peer: { en: 'Peer Review', vi: 'Bài tập Chấm chéo' },
   discussionPrompt: { en: 'Discussion Prompt', vi: 'Câu hỏi thảo luận' },
@@ -308,6 +322,11 @@ function updateUILanguage() {
     document.getElementById('txt-btn-auto-review').textContent = t('btnAutoReview');
   }
 
+  const autoQuizBtn = document.getElementById('btn-auto-quiz');
+  if (autoQuizBtn && !autoQuizBtn.classList.contains('loading')) {
+    document.getElementById('txt-btn-auto-quiz').textContent = t('btnAutoQuiz');
+  }
+
   const skipAllDiscBtn = document.getElementById('btn-skip-all-discussions');
   if (skipAllDiscBtn && !skipAllDiscBtn.classList.contains('loading')) {
     document.getElementById('txt-btn-skip-all-discussions').textContent = t('btnSkipAllDiscussions');
@@ -343,10 +362,13 @@ function refreshPopupApiKeyUI(preferredProvider) {
   const tabs = document.querySelectorAll('.provider-tab');
 
   function renderWithConfig(cfg) {
+    const activeProv = cfg?.activeProvider || cfg?.provider;
     if (preferredProvider && AI_PROVIDERS[preferredProvider]) {
       currentPopupProvider = preferredProvider;
-    } else if (cfg?.activeProvider && AI_PROVIDERS[cfg.activeProvider]) {
-      currentPopupProvider = cfg.activeProvider;
+    } else if (!currentPopupProvider && activeProv && AI_PROVIDERS[activeProv]) {
+      currentPopupProvider = activeProv;
+    } else if (!currentPopupProvider) {
+      currentPopupProvider = 'gemini';
     }
 
     tabs.forEach((tab) => {
@@ -639,13 +661,21 @@ async function loadContext() {
 
     // Switch buttons based on context
     const isPeer = context.itemType === 'peer';
+    const isGradedQuiz = context.itemType === 'gradedQuiz';
+    const autoQuizBtnEl = document.getElementById('btn-auto-quiz');
 
-    // 1. Hoàn thành bài hiện tại (hoặc nút Chấm bài nếu là Peer Review)
+    // 1. Hoàn thành bài hiện tại (hoặc nút Chấm bài / AI Quiz tùy ngữ cảnh)
     if (isPeer) {
       document.getElementById('btn-auto-review').style.display = 'flex';
+      if (autoQuizBtnEl) autoQuizBtnEl.style.display = 'none';
+      document.getElementById('btn-skip-current').style.display = 'none';
+    } else if (isGradedQuiz) {
+      document.getElementById('btn-auto-review').style.display = 'none';
+      if (autoQuizBtnEl) autoQuizBtnEl.style.display = 'flex';
       document.getElementById('btn-skip-current').style.display = 'none';
     } else {
       document.getElementById('btn-auto-review').style.display = 'none';
+      if (autoQuizBtnEl) autoQuizBtnEl.style.display = 'none';
       document.getElementById('btn-skip-current').style.display = 'flex';
     }
 
@@ -662,6 +692,29 @@ async function loadContext() {
     document.getElementById('action-buttons').style.display = 'none';
     document.getElementById('empty-msg').style.display = 'flex';
     return null;
+  }
+}
+
+async function autoAnswerQuiz() {
+  hideAlert();
+  setLoading('btn-auto-quiz', 'txt-btn-auto-quiz', true, 'processingQuiz');
+
+  try {
+    const { tab } = await getActiveCourseraTab();
+    if (!tab) throw new Error(t('notOnLesson'));
+
+    const result = await chrome.tabs.sendMessage(tab.id, { action: 'autoAnswerGradedQuiz' });
+    if (result && result.success) {
+      const msg = (result.key && t(result.key, result.params)) || result.message;
+      showAlert('success', msg);
+    } else {
+      const errorMsg = (result?.key && t(result.key, result.params)) || result?.error || t('unknownError');
+      showAlert('error', errorMsg);
+    }
+  } catch (error) {
+    showAlert('error', error.message || t('unknownError'));
+  } finally {
+    setLoading('btn-auto-quiz', 'txt-btn-auto-quiz', false, 'btnAutoQuiz');
   }
 }
 
@@ -890,6 +943,10 @@ document.getElementById('btn-confirm-ok').addEventListener('click', async () => 
 document.getElementById('btn-skip-all').addEventListener('click', () => requestBulk('vr', 'confirmBulkVR', markAllCompleted));
 document.getElementById('btn-skip-all-discussions').addEventListener('click', () => requestBulk('disc', 'confirmBulkDisc', markAllDiscussionsCompleted));
 document.getElementById('btn-auto-review').addEventListener('click', autoGradePeerReview);
+const btnAutoQuiz = document.getElementById('btn-auto-quiz');
+if (btnAutoQuiz) {
+  btnAutoQuiz.addEventListener('click', autoAnswerQuiz);
+}
 
 document.getElementById('lnk-footer-rate').addEventListener('click', (e) => {
   e.preventDefault();
@@ -1066,7 +1123,7 @@ if (popupDeleteKeyBtn) {
 function handlePopupSaveKey() {
   if (!popupKeyInput) return;
   const key = popupKeyInput.value.trim();
-  const prov = currentPopupProvider || 'gemini';
+  let prov = currentPopupProvider || 'gemini';
   if (!key) {
     chrome.runtime.sendMessage({ action: 'getAiConfig' }, (res) => {
       const existingKey = res?.keys?.[prov] || (prov === 'gemini' ? res?.apiKey : null);
@@ -1078,12 +1135,18 @@ function handlePopupSaveKey() {
     });
     return;
   }
+  if (key.startsWith('nvapi-')) {
+    prov = 'nvidia';
+    currentPopupProvider = 'nvidia';
+  }
   chrome.runtime.sendMessage({ action: 'setAiKey', provider: prov, key }, (res) => {
     if (res && res.ok) {
+      const targetProv = (res.provider && AI_PROVIDERS[res.provider]) ? res.provider : prov;
+      currentPopupProvider = targetProv;
       popupKeyInput.value = '';
       if (popupClearKeyBtn) popupClearKeyBtn.style.display = 'none';
       showAlert('success', t('apiKeySaved'));
-      refreshPopupApiKeyUI(prov);
+      refreshPopupApiKeyUI(targetProv);
     } else {
       // Legacy fallback
       chrome.runtime.sendMessage({ action: 'setGeminiApiKey', key }, (legacyRes) => {

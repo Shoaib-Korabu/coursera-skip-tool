@@ -1384,6 +1384,166 @@ async function runTests() {
     passedCount++;
   }
 
+  // TC-27: NVIDIA NIM provider & auto-routing when nvapi- key is saved under OpenAI
+  {
+    totalCount++;
+    console.log('TC-27: NVIDIA NIM provider & auto-routing for nvapi- keys...');
+    const sb = createSandbox('https://www.coursera.org/learn/iot/assignment-submission/test/quiz/attempt');
+
+    let calledProvider = null;
+    let calledApiKey = null;
+    const fakeConfig = {
+      provider: 'openai',
+      keys: {
+        gemini: null,
+        openai: 'nvapi-test-nvidia-key-from-openai-tab', // Saved under OpenAI tab as in user screenshot
+        groq: null,
+        nvidia: null
+      }
+    };
+
+    sb.chrome.runtime.sendMessage = (msg, callback) => {
+      if (msg.action === 'getAiConfig') {
+        callback(fakeConfig);
+      } else if (msg.action === 'callAiApi') {
+        calledProvider = msg.provider;
+        calledApiKey = msg.apiKey;
+        callback({
+          ok: true,
+          data: {
+            text: '<think>Reasoning about IoT question [0, 1]...</think>\n[{"q":1,"answers":[1]}]',
+            model: 'nvidia/nemotron-3.5-lightning-30b-a3b'
+          }
+        });
+      }
+    };
+
+    const form = new HTMLElement('FORM');
+    form.setAttribute('data-testid', 'question-form');
+    const p = new HTMLElement('P');
+    p.textContent = 'Which protocol is lightweight for IoT?';
+    const radio1 = new HTMLInputElement('radio');
+    radio1.value = 'FTP';
+    const label1 = new HTMLElement('LABEL');
+    label1.textContent = 'FTP';
+    label1.appendChild(radio1);
+    const radio2 = new HTMLInputElement('radio');
+    radio2.value = 'MQTT';
+    const label2 = new HTMLElement('LABEL');
+    label2.textContent = 'MQTT';
+    label2.appendChild(radio2);
+    form.appendChild(p);
+    form.appendChild(label1);
+    form.appendChild(label2);
+    sb.document.body.appendChild(form);
+
+    const result = await vm.runInContext('autoAnswerGradedQuiz()', sb);
+    assert.strictEqual(result.success, true, 'Should succeed with nvapi- key');
+    assert.strictEqual(calledProvider, 'nvidia', 'Should auto-route nvapi- key to nvidia provider');
+    assert.strictEqual(calledApiKey, 'nvapi-test-nvidia-key-from-openai-tab');
+    assert.strictEqual(radio2.checked, true, 'Option index 1 (MQTT) should be selected');
+
+    console.log('  -> PASS: nvapi- key auto-routed to NVIDIA NIM, <think> stripped, and quiz answered\n');
+    passedCount++;
+  }
+
+  // TC-28: background.js NVIDIA NIM proxy & setAiKey auto-routing
+  {
+    totalCount++;
+    console.log('TC-28: background.js NVIDIA NIM proxy & setAiKey auto-routing...');
+    const bgCode = fs.readFileSync(path.join(__dirname, 'background.js'), 'utf8');
+    let bgListener = null;
+    const storageData = {};
+    const fetchCalls = [];
+
+    const bgSandbox = {
+      console,
+      fetch: async (url, opts) => {
+        fetchCalls.push({ url, opts });
+        if (url === 'https://integrate.api.nvidia.com/v1/models') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              data: [
+                { id: 'nvidia/nemotron-3.5-lightning-30b-a3b' },
+                { id: 'meta/llama-3.3-70b-instruct' }
+              ]
+            })
+          };
+        }
+        if (url === 'https://integrate.api.nvidia.com/v1/chat/completions') {
+          const body = JSON.parse(opts.body);
+          assert.strictEqual(body.model, 'nvidia/nemotron-3.5-lightning-30b-a3b');
+          assert.deepEqual(body.chat_template_kwargs, { enable_thinking: false });
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              choices: [
+                {
+                  message: {
+                    content: '<think>internal trace</think>[{"q":1,"answers":[0]}]'
+                  }
+                }
+              ]
+            })
+          };
+        }
+        throw new Error('Unexpected URL: ' + url);
+      },
+      chrome: {
+        runtime: {
+          onMessage: {
+            addListener: (fn) => { bgListener = fn; }
+          }
+        },
+        storage: {
+          local: {
+            get: (keys, cb) => {
+              const out = {};
+              keys.forEach((k) => { if (k in storageData) out[k] = storageData[k]; });
+              cb(out);
+            },
+            set: (obj, cb) => {
+              Object.assign(storageData, obj);
+              if (cb) cb();
+            },
+            remove: (keys, cb) => {
+              keys.forEach((k) => delete storageData[k]);
+              if (cb) cb();
+            }
+          }
+        }
+      }
+    };
+
+    vm.createContext(bgSandbox);
+    vm.runInContext(bgCode, bgSandbox);
+    assert.ok(typeof bgListener === 'function', 'background.js should register onMessage listener');
+
+    // 1. Saving an nvapi- key even with provider="openai" stores it under nvidiaApiKey and sets aiProvider="nvidia"
+    const saveRes = await new Promise((resolve) => {
+      bgListener({ action: 'setAiKey', provider: 'openai', key: 'nvapi-demo123456' }, {}, resolve);
+    });
+    assert.strictEqual(saveRes.ok, true);
+    assert.strictEqual(saveRes.provider, 'nvidia');
+    assert.strictEqual(storageData.nvidiaApiKey, 'nvapi-demo123456');
+    assert.strictEqual(storageData.aiProvider, 'nvidia');
+
+    // 2. Calling callAiApi with nvapi- key routes to integrate.api.nvidia.com/v1/chat/completions
+    const apiRes = await new Promise((resolve) => {
+      bgListener({ action: 'callAiApi', provider: 'openai', apiKey: 'nvapi-demo123456', prompt: 'Q1...' }, {}, resolve);
+    });
+    assert.strictEqual(apiRes.ok, true);
+    assert.strictEqual(apiRes.data.text, '[{"q":1,"answers":[0]}]');
+    assert.strictEqual(apiRes.data.model, 'nvidia/nemotron-3.5-lightning-30b-a3b');
+    assert.ok(fetchCalls.some((c) => c.url === 'https://integrate.api.nvidia.com/v1/chat/completions'));
+
+    console.log('  -> PASS: background.js routes NVIDIA NIM calls and strips <think> tags accurately\n');
+    passedCount++;
+  }
+
   console.log('====================================================');
   console.log(`RESULTS: ${passedCount} / ${totalCount} TESTS PASSED!`);
   console.log('====================================================');

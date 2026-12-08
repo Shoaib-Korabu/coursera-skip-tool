@@ -1178,6 +1178,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       .catch((err) => sendResponse({ success: false, error: `Lỗi: ${err.message}` }));
     return true;
   }
+  if (message.action === 'autoAnswerGradedQuiz') {
+    autoAnswerGradedQuiz()
+      .then(sendResponse)
+      .catch((err) => sendResponse({ success: false, error: `Lỗi: ${err.message}` }));
+    return true;
+  }
   if (message.action === 'checkDiscussionPrompt') {
     sendResponse(checkDiscussionPrompt());
     return false;
@@ -1671,7 +1677,9 @@ async function callAiWithRetry(provider, apiKey, prompt, maxRetry = 2) {
     console.log(`[CourseraSkip] ${provider} raw answer response:`, rawText.slice(0, 500));
 
     let parsed = null;
-    const trimmed = rawText.trim();
+    // Strip any <think>...</think> reasoning blocks before parsing JSON
+    const cleanedText = rawText.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+    const trimmed = cleanedText || rawText.trim();
 
     // 1. Direct JSON parse
     try {
@@ -1887,6 +1895,11 @@ async function autoAnswerGradedQuiz() {
     };
   }
 
+  // If user previously saved an NVIDIA NIM key (nvapi-...) under OpenAI or another tab, route it to NVIDIA automatically
+  if (apiKey.trim().startsWith('nvapi-') && activeProvider !== 'nvidia') {
+    activeProvider = 'nvidia';
+  }
+
   // 2. Extract questions
   const questions = extractQuizQuestions();
   if (questions.length === 0) {
@@ -1962,9 +1975,19 @@ const AI_PROVIDERS = {
     hintEn: 'Get a free, ultra-fast key at GroqCloud (console.groq.com)',
     url: 'https://console.groq.com/keys',
   },
+  nvidia: {
+    id: 'nvidia',
+    name: 'NVIDIA NIM',
+    placeholder: 'nvapi-...',
+    labelVi: 'NVIDIA NIM API Key',
+    labelEn: 'NVIDIA NIM API Key',
+    hintVi: 'Lấy key miễn phí tại NVIDIA Build (build.nvidia.com)',
+    hintEn: 'Get a free key at NVIDIA Build (build.nvidia.com)',
+    url: 'https://build.nvidia.com',
+  },
 };
 
-let currentWidgetProvider = 'gemini';
+let currentWidgetProvider = null;
 // =========================================================================
 const GUIDE_URL = 'https://tuankiet18-dev.github.io/coursera-skip-privacy/guide.html';
 const GITHUB_URL = 'https://github.com/tuankiet18-dev/coursera-skip-tool';
@@ -2023,7 +2046,7 @@ const WIDGET_I18N = {
     btnAlreadyRated: 'Đã đánh giá',
     btnReloadCoursera: 'Tải lại trang',
     ratingThankYou: 'Cảm ơn bạn đã luôn ủng hộ tiện ích!',
-    settingsTitle: 'Cài đặt AI (Gemini / GPT / Groq)',
+    settingsTitle: 'Cài đặt AI (Gemini / GPT / Groq / NVIDIA)',
     apiKeyLabel: 'API Key',
     apiKeySave: 'Lưu',
     apiKeySaved: 'Đã lưu API key thành công!',
@@ -2107,7 +2130,7 @@ const WIDGET_I18N = {
     btnAlreadyRated: 'Already Rated',
     btnReloadCoursera: 'Reload Page',
     ratingThankYou: 'Thank you for your support!',
-    settingsTitle: 'AI Settings (Gemini / GPT / Groq)',
+    settingsTitle: 'AI Settings (Gemini / GPT / Groq / NVIDIA)',
     apiKeyLabel: 'API Key',
     apiKeySave: 'Save',
     apiKeySaved: 'API key saved successfully!',
@@ -3511,7 +3534,7 @@ function initFloatingWidget() {
         <!-- Settings Panel (hidden by default) -->
         <div class="cs-settings" id="cs-settings" style="display: none;">
           <div class="cs-settings-header">
-            <span class="cs-settings-title" id="cs-settings-title">Cài đặt AI (Gemini / GPT / Groq)</span>
+            <span class="cs-settings-title" id="cs-settings-title">Cài đặt AI (Gemini / GPT / Groq / NVIDIA)</span>
             <span class="cs-key-status-badge empty" id="cs-key-status-badge">○ Chưa có key</span>
           </div>
 
@@ -3520,6 +3543,7 @@ function initFloatingWidget() {
             <button type="button" class="cs-provider-tab active" data-provider="gemini">Gemini</button>
             <button type="button" class="cs-provider-tab" data-provider="openai">OpenAI</button>
             <button type="button" class="cs-provider-tab" data-provider="groq">Groq</button>
+            <button type="button" class="cs-provider-tab" data-provider="nvidia">NVIDIA</button>
           </div>
 
           <div class="cs-input-group">
@@ -3795,8 +3819,7 @@ function initFloatingWidget() {
   function handleSaveApiKey() {
     if (!apiKeyInput) return;
     const key = apiKeyInput.value.trim();
-    const provider = currentWidgetProvider || 'gemini';
-    const provName = AI_PROVIDERS[provider]?.name || provider;
+    let provider = currentWidgetProvider || 'gemini';
 
     if (!key) {
       chrome.runtime.sendMessage({ action: 'getAiConfig' }, (res) => {
@@ -3810,11 +3833,20 @@ function initFloatingWidget() {
       return;
     }
 
+    if (key.startsWith('nvapi-')) {
+      provider = 'nvidia';
+      currentWidgetProvider = 'nvidia';
+    }
+    const provName = AI_PROVIDERS[provider]?.name || provider;
+
     chrome.runtime.sendMessage({ action: 'setAiKey', provider, key }, (res) => {
       if (res && res.ok) {
+        if (res.provider && AI_PROVIDERS[res.provider]) {
+          currentWidgetProvider = res.provider;
+        }
         apiKeyInput.value = '';
         if (clearInputBtn) clearInputBtn.style.display = 'none';
-        showWidgetAlert('success', `${wt('apiKeySaved')} (${provName})`);
+        showWidgetAlert('success', `${wt('apiKeySaved')} (${AI_PROVIDERS[currentWidgetProvider]?.name || provName})`);
         refreshWidgetApiKeyUI();
       } else {
         showWidgetAlert('error', wt('unknownError'));
