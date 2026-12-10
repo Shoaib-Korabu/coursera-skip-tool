@@ -1711,6 +1711,164 @@ async function runTests() {
     passedCount++;
   }
 
+  // TC-31: extractQuizQuestions() splits modern single-form Coursera quiz (mixed radios + unnamed checkboxes + honor code)
+  {
+    totalCount++;
+    console.log('TC-31: extractQuizQuestions() splits single-form Coursera quiz with radios, unnamed checkboxes, and honor code...');
+    const sb = createSandbox('https://www.coursera.org/learn/iot-cyber-security/assignment-submission/2uCi0/introduction-quiz/attempt');
+
+    // Outer <form data-testid="assignment-form"> wrapping ALL questions (the exact trap that previously collapsed all questions into Q1!)
+    const outerForm = new HTMLElement('FORM');
+    outerForm.setAttribute('data-testid', 'assignment-form');
+
+    // Question 1 (radio, inside fieldset with option <p> elements)
+    const q1Card = new HTMLElement('DIV');
+    const q1Num = new HTMLElement('SPAN'); q1Num.textContent = '1.';
+    const q1Pts = new HTMLElement('SPAN'); q1Pts.textContent = '1 point';
+    const q1Prompt = new HTMLElement('P'); q1Prompt.textContent = 'Which of these is not an example of an IoT device?';
+    const q1Fieldset = new HTMLElement('FIELDSET');
+    ['Fitbit', 'Raspberry Pi', 'Apple watch', 'Cash register'].forEach((optText, i) => {
+      const lbl = new HTMLElement('LABEL');
+      const inp = new HTMLInputElement('radio');
+      inp.name = 'q1-radio';
+      inp.value = String(i);
+      const p = new HTMLElement('P'); p.textContent = optText;
+      lbl.appendChild(inp);
+      lbl.appendChild(p);
+      lbl.textContent = optText;
+      q1Fieldset.appendChild(lbl);
+    });
+    q1Card.appendChild(q1Num);
+    q1Card.appendChild(q1Pts);
+    q1Card.appendChild(q1Prompt);
+    q1Card.appendChild(q1Fieldset);
+
+    // Question 2 (radio)
+    const q2Card = new HTMLElement('DIV');
+    const q2Prompt = new HTMLElement('P'); q2Prompt.textContent = 'The "smart grid" applies to which sector';
+    const q2Fieldset = new HTMLElement('FIELDSET');
+    ['Personal fitness', 'E-Commerce', 'Power', 'Defense'].forEach((optText, i) => {
+      const lbl = new HTMLElement('LABEL');
+      const inp = new HTMLInputElement('radio');
+      inp.name = 'q2-radio';
+      inp.value = String(i);
+      lbl.appendChild(inp);
+      lbl.textContent = optText;
+      q2Fieldset.appendChild(lbl);
+    });
+    q2Card.appendChild(q2Prompt);
+    q2Card.appendChild(q2Fieldset);
+
+    // Question 3 (checkboxes WITHOUT shared name attribute)
+    const q3Card = new HTMLElement('DIV');
+    const q3Prompt = new HTMLElement('P'); q3Prompt.textContent = 'Select all IoT protocols:';
+    const q3Group = new HTMLElement('FIELDSET');
+    ['MQTT', 'CoAP', 'VHS'].forEach((optText, i) => {
+      const lbl = new HTMLElement('LABEL');
+      const inp = new HTMLInputElement('checkbox');
+      inp.name = ''; // no name attribute!
+      inp.value = String(i);
+      lbl.appendChild(inp);
+      lbl.textContent = optText;
+      q3Group.appendChild(lbl);
+    });
+    q3Card.appendChild(q3Prompt);
+    q3Card.appendChild(q3Group);
+
+    // Honor code checkbox at bottom (must be excluded!)
+    const honorDiv = new HTMLElement('DIV');
+    const honorLbl = new HTMLElement('LABEL');
+    const honorCb = new HTMLInputElement('checkbox');
+    honorLbl.appendChild(honorCb);
+    honorLbl.textContent = 'I understand that submitting work that is not my own violates the Honor Code.';
+    honorDiv.appendChild(honorLbl);
+
+    outerForm.appendChild(q1Card);
+    outerForm.appendChild(q2Card);
+    outerForm.appendChild(q3Card);
+    outerForm.appendChild(honorDiv);
+    sb.document.body.appendChild(outerForm);
+
+    const extracted = vm.runInContext('extractQuizQuestions()', sb);
+    assert.strictEqual(extracted.length, 3, 'Must extract all 3 questions separately and exclude Honor Code');
+    assert.strictEqual(extracted[0].questionText, 'Which of these is not an example of an IoT device?');
+    assert.strictEqual(extracted[0].type, 'single');
+    assert.deepEqual(extracted[0].options.map((o) => o.label), ['Fitbit', 'Raspberry Pi', 'Apple watch', 'Cash register']);
+
+    assert.strictEqual(extracted[1].questionText, 'The "smart grid" applies to which sector');
+    assert.strictEqual(extracted[1].type, 'single');
+    assert.deepEqual(extracted[1].options.map((o) => o.label), ['Personal fitness', 'E-Commerce', 'Power', 'Defense']);
+
+    assert.strictEqual(extracted[2].questionText, 'Select all IoT protocols:');
+    assert.strictEqual(extracted[2].type, 'multi');
+    assert.deepEqual(extracted[2].options.map((o) => o.label), ['MQTT', 'CoAP', 'VHS']);
+
+    console.log('  -> PASS: extractQuizQuestions() cleanly split all 3 questions, preserved prompts, and excluded Honor Code\n');
+    passedCount++;
+  }
+
+  // TC-32: fillQuizAnswers() handles string/letter indices & checkbox re-runs, and autoAnswerGradedQuiz() rejects read-only feedback pages
+  {
+    totalCount++;
+    console.log('TC-32: fillQuizAnswers() string/letter indices + checkbox re-runs + read-only feedback guard...');
+    const sb = createSandbox('https://www.coursera.org/learn/iot/assignment-submission/2uCi0/introduction-quiz/view-feedback');
+
+    const makeCheckbox = (initiallyChecked) => {
+      const el = new HTMLInputElement('checkbox');
+      el.checked = initiallyChecked;
+      el.click = function () { this.checked = !this.checked; };
+      return el;
+    };
+
+    const q1r0 = new HTMLInputElement('radio');
+    const q1r3 = new HTMLInputElement('radio');
+    const q2c0 = makeCheckbox(true);  // already checked, should stay checked!
+    const q2c1 = makeCheckbox(false); // should become checked!
+    const q2c2 = makeCheckbox(true);  // wrong pre-checked box, should become unchecked!
+
+    sb.questions = [
+      { index: 0, questionText: 'Q1', type: 'single', options: [
+        { label: 'Fitbit', element: q1r0 }, { label: 'Pi', element: new HTMLInputElement('radio') },
+        { label: 'Watch', element: new HTMLInputElement('radio') }, { label: 'Cash register', element: q1r3 }
+      ] },
+      { index: 1, questionText: 'Q2', type: 'multi', options: [
+        { label: 'MQTT', element: q2c0 }, { label: 'CoAP', element: q2c1 }, { label: 'VHS', element: q2c2 }
+      ] }
+    ];
+    // Test string q, letter answer ("D" -> 3), and string array indices (["0", "1"])
+    sb.answers = [
+      { q: '1', answers: ['D'] },
+      { q: '2', answers: ['0', '1'] }
+    ];
+
+    vm.runInContext('fillQuizAnswers(questions, answers)', sb);
+    assert.strictEqual(q1r3.checked, true, 'Letter "D" should select option index 3');
+    assert.strictEqual(q2c0.checked, true, 'Already-checked correct checkbox must stay checked');
+    assert.strictEqual(q2c1.checked, true, 'Unchecked correct checkbox must become checked');
+    assert.strictEqual(q2c2.checked, false, 'Previously-checked wrong checkbox must be unchecked');
+
+    // Read-only feedback page guard: all inputs disabled
+    const disabledForm = new HTMLElement('FORM');
+    disabledForm.setAttribute('data-testid', 'question-form');
+    const p = new HTMLElement('P'); p.textContent = 'Sample feedback question';
+    const dr1 = new HTMLInputElement('radio'); dr1.disabled = true; dr1.name = 'ro';
+    const dl1 = new HTMLElement('LABEL'); dl1.textContent = 'Opt A'; dl1.appendChild(dr1);
+    const dr2 = new HTMLInputElement('radio'); dr2.disabled = true; dr2.name = 'ro';
+    const dl2 = new HTMLElement('LABEL'); dl2.textContent = 'Opt B'; dl2.appendChild(dr2);
+    disabledForm.appendChild(p); disabledForm.appendChild(dl1); disabledForm.appendChild(dl2);
+    sb.document.body.appendChild(disabledForm);
+
+    sb.chrome.runtime.sendMessage = (msg, cb) => {
+      if (msg.action === 'getAiConfig') cb({ provider: 'coarena', keys: { coarena: 'coa_test' } });
+    };
+    const roRes = await vm.runInContext('autoAnswerGradedQuiz()', sb);
+    assert.strictEqual(roRes.success, false, 'Should block on read-only feedback page');
+    assert.ok(/Retry|chỉ đọc/i.test(roRes.error), 'Should tell user to click Retry first');
+
+    console.log('  -> PASS: fillQuizAnswers() and read-only feedback guard work accurately\n');
+    passedCount++;
+  }
+
   console.log('====================================================');
   console.log(`RESULTS: ${passedCount} / ${totalCount} TESTS PASSED!`);
   console.log('====================================================');

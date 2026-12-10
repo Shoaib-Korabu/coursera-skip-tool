@@ -1483,124 +1483,454 @@ async function autoPostDiscussion() {
 
 /**
  * Extract all quiz questions from the current page DOM.
- * Returns array of { index, questionText, type: 'single'|'multi', options: [{label, element}] }
+ * Returns array of { index, questionText, type: 'single'|'multi', options: [{label, element, labelEl}] }
  */
 function extractQuizQuestions() {
-  const questions = [];
+  const cleanText = (str) => (str || '').replace(/\s+/g, ' ').trim();
 
-  // Selector chains for question containers — Coursera has changed UI several times
+  const closestAny = (el, selectors) => {
+    if (!el || !el.closest) return null;
+    for (const sel of selectors) {
+      try {
+        const hit = el.closest(sel);
+        if (hit) return hit;
+      } catch (_) {}
+    }
+    return null;
+  };
+
+  const getLiveText = (el) => {
+    if (!el) return '';
+    return cleanText(el.innerText || el.textContent || '');
+  };
+
+  const getOptionInfo = (inp, scopeRoot) => {
+    let labelEl = null;
+    try {
+      labelEl = inp.closest ? inp.closest('label') : null;
+    } catch (_) {}
+
+    if (!labelEl && inp.id) {
+      try {
+        labelEl = (scopeRoot && scopeRoot.querySelector && scopeRoot.querySelector(`label[for="${inp.id}"]`))
+          || document.querySelector(`label[for="${inp.id}"]`);
+      } catch (_) {}
+    }
+
+    let label = '';
+    if (labelEl) {
+      label = getLiveText(labelEl);
+    }
+
+    if (!label && inp.getAttribute) {
+      const labelledBy = inp.getAttribute('aria-labelledby');
+      if (labelledBy && document.getElementById) {
+        label = cleanText(
+          labelledBy
+            .split(/\s+/)
+            .map((id) => getLiveText(document.getElementById(id)))
+            .filter(Boolean)
+            .join(' ')
+        );
+      }
+    }
+
+    if (!label && inp.getAttribute) {
+      label = cleanText(inp.getAttribute('aria-label') || '');
+    }
+
+    if (!label) {
+      const optWrapper = closestAny(inp, ['.rc-Option', '[class*="Option"]', '[class*="option"]', '[data-testid*="option"]']);
+      if (optWrapper && optWrapper.querySelectorAll) {
+        const wrapperInputs = optWrapper.querySelectorAll('input[type="radio"], input[type="checkbox"]');
+        if (wrapperInputs.length === 1) {
+          label = getLiveText(optWrapper);
+          if (!labelEl) labelEl = optWrapper;
+        }
+      }
+    }
+
+    label = label.replace(/^\s*[\u25CF\u25CB\u25A0\u25A1]\s*/, '').trim();
+    if (!label) label = inp.value || '';
+
+    return { label, element: inp, labelEl };
+  };
+
+  const isHonorCodeInput = (inp, label) => {
+    if (inp.type !== 'checkbox') return false;
+    if (/honor code|understand that submitting|my own work|i agree to|terms of use|plagiarism/i.test(label || '')) {
+      return true;
+    }
+    return Boolean(closestAny(inp, ['[data-testid*="honor"]', '[class*="HonorCode"]', '[class*="honor-code"]']));
+  };
+
+  const isInsideWidget = (el) => {
+    let curr = el;
+    while (curr) {
+      if (curr.id === 'coursera-skip-widget-host') return true;
+      curr = curr.parentElement;
+    }
+    return false;
+  };
+
+  const isNoiseText = (txt) => {
+    if (!txt) return true;
+    if (/^\d+\s*[\.\)]?$/.test(txt)) return true;
+    if (/^(?:\d+\s*\/\s*)?\d+\s*(?:point|points|pt|pts|điểm)$/i.test(txt)) return true;
+    if (/^(?:try again|correct|incorrect|unanswered|required|optional|question\s*\d*)$/i.test(txt)) return true;
+    return false;
+  };
+
+  const findLCA = (nodes) => {
+    if (!nodes || nodes.length === 0) return null;
+    if (nodes.length === 1) return nodes[0].parentElement || nodes[0];
+    const ancestorsOfFirst = [];
+    let curr = nodes[0];
+    while (curr) {
+      ancestorsOfFirst.push(curr);
+      curr = curr.parentElement;
+    }
+    for (const anc of ancestorsOfFirst) {
+      if (nodes.every((n) => anc.contains ? anc.contains(n) : anc === n)) {
+        return anc;
+      }
+    }
+    return document.body;
+  };
+
+  const extractPromptText = (container, groupInputs, optionLabelEls, idx) => {
+    const containsAnyInput = (el) => {
+      if (!el) return false;
+      return groupInputs.some((inp) => (el.contains ? el.contains(inp) : el === inp));
+    };
+
+    const isInsideAnyOption = (el) => {
+      if (!el) return false;
+      for (const lbl of optionLabelEls) {
+        if (lbl && (lbl === el || (lbl.contains && lbl.contains(el)))) return true;
+      }
+      const nearestLabel = el.closest ? el.closest('label') : null;
+      if (nearestLabel && containsAnyInput(nearestLabel)) return true;
+      return false;
+    };
+
+    // 1. Accessible aria-labelledby on the radio/checkbox group (standard on Coursera CDS)
+    const groupHost = closestAny(groupInputs[0], ['[role="radiogroup"]', '[role="group"]', 'fieldset']) || findLCA(groupInputs);
+    if (groupHost && groupHost.getAttribute) {
+      const labelledBy = groupHost.getAttribute('aria-labelledby');
+      if (labelledBy && document.getElementById) {
+        const refText = cleanText(
+          labelledBy
+            .split(/\s+/)
+            .map((id) => {
+              const target = document.getElementById(id);
+              if (!target || containsAnyInput(target) || isInsideAnyOption(target)) return '';
+              return getLiveText(target);
+            })
+            .filter((t) => t && !isNoiseText(t))
+            .join(' ')
+        );
+        if (refText) return refText;
+      }
+    }
+
+    // 2. Targeted prompt selectors inside the question container, strictly excluding option elements
+    const singleMatchSelectors = [
+      '[data-testid="question-text"]',
+      '[data-testid="cml-viewer"]',
+      '[id^="prompt"]',
+      '[class*="question-text"]',
+      '[class*="questionText"]',
+      '[class*="QuestionPrompt"]',
+      '[class*="prompt"]',
+      '.rc-CML',
+      'legend',
+    ];
+
+    for (const sel of singleMatchSelectors) {
+      let matches = [];
+      try {
+        matches = Array.from(container.querySelectorAll(sel));
+      } catch (_) {}
+      const valid = matches.find(
+        (el) => !containsAnyInput(el) && !isInsideAnyOption(el) && !isNoiseText(getLiveText(el))
+      );
+      if (valid) {
+        return getLiveText(valid);
+      }
+    }
+
+    // 3. Heading / paragraph elements inside container (outside options)
+    const blockSelectors = ['h2', 'h3', 'h4', 'p'];
+    const collected = [];
+    const seenText = new Set();
+    for (const sel of blockSelectors) {
+      let matches = [];
+      try {
+        matches = Array.from(container.querySelectorAll(sel));
+      } catch (_) {}
+      for (const el of matches) {
+        if (containsAnyInput(el) || isInsideAnyOption(el)) continue;
+        const txt = getLiveText(el);
+        if (!isNoiseText(txt) && !seenText.has(txt)) {
+          seenText.add(txt);
+          collected.push(txt);
+        }
+      }
+      if (collected.length > 0) return collected.join('\n');
+    }
+
+    // 4. Generic fallback: collect text from non-option subtrees of container
+    const fallbackParts = [];
+    const walkNonOption = (node) => {
+      if (!node || !node.children) return;
+      for (const child of node.children) {
+        if (child.tagName === 'BUTTON' || child.tagName === 'INPUT' || child.tagName === 'STYLE' || child.tagName === 'SCRIPT') {
+          continue;
+        }
+        if (isInsideAnyOption(child)) continue;
+        if (containsAnyInput(child)) {
+          walkNonOption(child);
+        } else {
+          const txt = getLiveText(child);
+          if (!isNoiseText(txt)) {
+            fallbackParts.push(txt);
+          }
+        }
+      }
+    };
+    walkNonOption(container);
+    if (fallbackParts.length > 0) {
+      return cleanText(fallbackParts.join(' '));
+    }
+
+    return `Câu ${idx + 1}`;
+  };
+
+  // Collect all candidate quiz inputs on the page in exact DOM order
+  const rawPageInputs = Array.from(document.querySelectorAll('input[type="radio"], input[type="checkbox"]')).filter(
+    (inp) => !isInsideWidget(inp)
+  );
+
+  // Filter out Honor Code / agreement checkboxes
+  const pageInputs = rawPageInputs.filter((inp) => {
+    if (inp.type === 'checkbox') {
+      const info = getOptionInfo(inp, document);
+      if (isHonorCodeInput(inp, info.label)) return false;
+    }
+    return true;
+  });
+
+  if (pageInputs.length === 0) {
+    console.log('[CourseraSkip] extractQuizQuestions: no quiz inputs found on page');
+    return [];
+  }
+
+  // Prefer enabled inputs if the page mixes active quiz questions with read-only elements
+  const enabledInputs = pageInputs.filter((inp) => !inp.disabled);
+  const workingInputs = enabledInputs.length > 0 ? enabledInputs : pageInputs;
+
+  // Step 1: Try known per-question container selectors, validating that no single container swallows multiple questions
   const questionContainerSelectors = [
+    '[data-testid^="part-Submission_"]',
     '[data-testid="question-form"]',
+    '.rc-FormPartsQuestion',
     '.rc-QuestionView',
     '[class*="QuestionView"]',
     '[data-testid*="quiz-question"]',
-    '.css-qi35gx',           // common Coursera quiz wrapper class
+    '.css-qi35gx',
     'form[data-testid]',
   ];
 
-  let containers = [];
+  let matchedContainers = [];
   for (const sel of questionContainerSelectors) {
-    const found = Array.from(document.querySelectorAll(sel));
-    if (found.length > 0) {
-      containers = found;
-      console.log(`[CourseraSkip] Quiz containers found via: ${sel} (${found.length})`);
-      break;
+    let found = [];
+    try {
+      found = Array.from(document.querySelectorAll(sel));
+    } catch (_) {
+      continue;
     }
+    if (found.length === 0) continue;
+
+    // Keep only containers that hold quiz inputs (and no nested matched containers)
+    const relevant = found.filter((c) => {
+      if (isInsideWidget(c)) return false;
+      const inps = workingInputs.filter((inp) => (c.contains ? c.contains(inp) : false));
+      return inps.length >= 2;
+    });
+    if (relevant.length === 0) continue;
+
+    // Validate: reject any selector where one container holds >1 radio group or mixed radios + checkboxes
+    const isOuterWrapper = relevant.some((c) => {
+      const inps = workingInputs.filter((inp) => c.contains(inp));
+      const radios = inps.filter((i) => i.type === 'radio');
+      const checkboxes = inps.filter((i) => i.type === 'checkbox');
+      if (radios.length > 0 && checkboxes.length > 0) return true;
+      const radioNames = new Set(radios.map((r) => r.name).filter(Boolean));
+      if (radioNames.size > 1) return true;
+      return false;
+    });
+    if (isOuterWrapper) {
+      console.log(`[CourseraSkip] Skipping outer wrapper selector: ${sel}`);
+      continue;
+    }
+
+    // Ensure these containers cover all (or nearly all) quiz inputs on the page
+    const coveredCount = workingInputs.filter((inp) => relevant.some((c) => c.contains(inp))).length;
+    if (coveredCount < workingInputs.length && workingInputs.length - coveredCount >= 2) {
+      console.log(`[CourseraSkip] Selector ${sel} only covered ${coveredCount}/${workingInputs.length} inputs — using universal grouper`);
+      continue;
+    }
+
+    matchedContainers = relevant;
+    console.log(`[CourseraSkip] Quiz containers found via: ${sel} (${relevant.length})`);
+    break;
   }
 
-  // Fallback: find all radio/checkbox groups by name attribute
-  if (containers.length === 0) {
-    console.log('[CourseraSkip] No quiz containers found — using input group fallback');
-    const allInputs = Array.from(document.querySelectorAll('input[type="radio"], input[type="checkbox"]'));
-    const groupNames = [...new Set(allInputs.map((i) => i.name).filter(Boolean))];
-    groupNames.forEach((name, idx) => {
-      const groupInputs = allInputs.filter((i) => i.name === name);
+  const questions = [];
+
+  if (matchedContainers.length > 0) {
+    matchedContainers.forEach((container, idx) => {
+      const groupInputs = workingInputs.filter((inp) => container.contains(inp));
       if (groupInputs.length < 2) return;
+
       const type = groupInputs[0].type === 'radio' ? 'single' : 'multi';
-
-      // Find question text from nearest label or heading
-      let questionText = '';
-      const firstInput = groupInputs[0];
-      const closestHeading = firstInput.closest('[class*="question"], [class*="Question"], fieldset, form')?.querySelector('h3, h4, p, [class*="text"], [class*="prompt"]');
-      if (closestHeading) questionText = closestHeading.innerText.trim();
-      if (!questionText) questionText = `Câu ${idx + 1}`;
-
-      const options = groupInputs.map((inp) => {
-        const labelEl = inp.closest('label') || document.querySelector(`label[for="${inp.id}"]`);
-        const label = labelEl ? labelEl.innerText.trim().replace(/^\s*[\u25CF\u25CB\u25A0\u25A1]\s*/, '') : `Option ${inp.value}`;
-        return { label, element: inp };
+      const options = groupInputs.map((inp, oi) => {
+        const info = getOptionInfo(inp, container);
+        return {
+          label: info.label || `Option ${oi}`,
+          element: inp,
+          labelEl: info.labelEl,
+        };
       });
 
-      questions.push({ index: idx, questionText, type, options });
+      const optionLabelEls = options.map((o) => o.labelEl).filter(Boolean);
+      const questionText = extractPromptText(container, groupInputs, optionLabelEls, idx);
+      questions.push({ index: questions.length, questionText, type, options });
     });
-    return questions;
+  } else {
+    // Step 2: Universal DOM-tree grouper (works on ANY Coursera layout, including mixed radios & unnamed checkboxes)
+    console.log('[CourseraSkip] Using universal DOM-tree quiz grouper');
+    const radioMap = new Map();
+    const checkboxMap = new Map();
+    const groups = [];
+
+    const findCheckboxGroupHost = (cb) => {
+      const explicit = closestAny(cb, [
+        '[role="group"]',
+        'fieldset',
+        '[data-testid^="part-Submission_"]',
+        '.rc-FormPartsQuestion',
+        '[class*="Question"]',
+        '[class*="question"]',
+      ]);
+      if (explicit) {
+        const hasRadios = workingInputs.some((i) => i.type === 'radio' && explicit.contains(i));
+        if (!hasRadios) return explicit;
+      }
+      // Walk up to the smallest ancestor containing >= 2 checkboxes and 0 radios
+      let curr = cb.parentElement;
+      while (curr && curr !== document.body && curr !== document.documentElement) {
+        const cbs = workingInputs.filter((i) => i.type === 'checkbox' && curr.contains(i));
+        const rads = workingInputs.filter((i) => i.type === 'radio' && curr.contains(i));
+        if (rads.length > 0) break;
+        if (cbs.length >= 2) return curr;
+        curr = curr.parentElement;
+      }
+      return cb.name ? `cb-name:${cb.name}` : cb.parentElement || cb;
+    };
+
+    const findRadioGroupKey = (rad) => {
+      if (rad.name) return `rad-name:${rad.name}`;
+      const host = closestAny(rad, ['[role="radiogroup"]', 'fieldset', '[data-testid^="part-Submission_"]']);
+      return host || rad.parentElement || rad;
+    };
+
+    workingInputs.forEach((inp, domOrder) => {
+      if (inp.type === 'radio') {
+        const key = findRadioGroupKey(inp);
+        if (!radioMap.has(key)) {
+          const g = { type: 'single', inputs: [], order: domOrder };
+          radioMap.set(key, g);
+          groups.push(g);
+        }
+        radioMap.get(key).inputs.push(inp);
+      } else {
+        const key = findCheckboxGroupHost(inp);
+        if (!checkboxMap.has(key)) {
+          const g = { type: 'multi', inputs: [], order: domOrder };
+          checkboxMap.set(key, g);
+          groups.push(g);
+        }
+        checkboxMap.get(key).inputs.push(inp);
+      }
+    });
+
+    const validGroups = groups.filter((g) => g.inputs.length >= 2).sort((a, b) => a.order - b.order);
+
+    validGroups.forEach((group, idx) => {
+      const groupSet = new Set(group.inputs);
+      const otherInputs = workingInputs.filter((inp) => !groupSet.has(inp));
+
+      // Find exact per-question root: highest ancestor containing ONLY this question's inputs
+      let qRoot = findLCA(group.inputs) || document.body;
+      while (
+        qRoot &&
+        qRoot.parentElement &&
+        qRoot.parentElement !== document.body &&
+        qRoot.parentElement !== document.documentElement &&
+        qRoot.parentElement.tagName !== 'MAIN'
+      ) {
+        if (otherInputs.length === 0) {
+          // On a single-question page, stop once qRoot already has a non-option prompt
+          const tempLabels = group.inputs.map((i) => getOptionInfo(i, qRoot).labelEl).filter(Boolean);
+          const probe = extractPromptText(qRoot, group.inputs, tempLabels, idx);
+          if (probe && probe !== `Câu ${idx + 1}` && probe.length >= 8) break;
+        }
+        const parent = qRoot.parentElement;
+        const containsOther = otherInputs.some((other) => (parent.contains ? parent.contains(other) : false));
+        if (containsOther) break;
+        qRoot = parent;
+      }
+
+      const options = group.inputs.map((inp, oi) => {
+        const info = getOptionInfo(inp, qRoot);
+        return {
+          label: info.label || `Option ${oi}`,
+          element: inp,
+          labelEl: info.labelEl,
+        };
+      });
+
+      const optionLabelEls = options.map((o) => o.labelEl).filter(Boolean);
+      const questionText = extractPromptText(qRoot, group.inputs, optionLabelEls, idx);
+      questions.push({ index: questions.length, questionText, type: group.type, options });
+    });
   }
 
-  // Parse containers
-  containers.forEach((container, idx) => {
-    // Get question text
-    const textSelectors = [
-      '[data-testid="question-text"]',
-      '[class*="question-text"]',
-      '[class*="questionText"]',
-      '.rc-CML',
-      '[class*="prompt"]',
-      'h3', 'h4', 'p',
-    ];
-    let questionText = '';
-    for (const sel of textSelectors) {
-      const el = container.querySelector(sel);
-      if (el && el.innerText.trim()) {
-        questionText = el.innerText.trim();
-        break;
-      }
-    }
-    if (!questionText) questionText = `Câu ${idx + 1}`;
-
-    const radios = Array.from(container.querySelectorAll('input[type="radio"]'));
-    const checkboxes = Array.from(container.querySelectorAll('input[type="checkbox"]'));
-
-    const inputs = radios.length > 0 ? radios : checkboxes;
-    if (inputs.length === 0) return;
-
-    const type = radios.length > 0 ? 'single' : 'multi';
-
-    const options = inputs.map((inp) => {
-      const labelEl = inp.closest('label') || container.querySelector(`label[for="${inp.id}"]`);
-      let label = '';
-      if (labelEl) {
-        // Remove the input itself from text extraction
-        try {
-          const clone = labelEl.cloneNode ? labelEl.cloneNode(true) : labelEl;
-          if (clone && clone.querySelectorAll) {
-            clone.querySelectorAll('input').forEach((e) => e.remove && e.remove());
-          }
-          label = (clone?.innerText || clone?.textContent || '').trim();
-        } catch (_) {
-          label = (labelEl.innerText || labelEl.textContent || '').trim();
-        }
-      }
-      if (!label) label = inp.value || `Option ${inputs.indexOf(inp)}`;
-      return { label, element: inp };
-    });
-
-    questions.push({ index: idx, questionText, type, options });
-  });
-
-  console.log(`[CourseraSkip] extractQuizQuestions: found ${questions.length} questions`);
+  console.log(
+    `[CourseraSkip] extractQuizQuestions: found ${questions.length} questions`,
+    questions.map((q, i) => ({
+      q: i + 1,
+      type: q.type,
+      text: q.questionText.slice(0, 90),
+      options: q.options.map((o) => o.label.slice(0, 50)),
+    }))
+  );
   return questions;
 }
 
 /**
- * Build a structured prompt for Gemini.
+ * Build a structured prompt for AI quiz answering.
  */
 function buildGeminiPrompt(questions) {
   const lines = [
-    'You are an AI assistant helping answer a graded online quiz. Read each question carefully and select the best answer(s).',
+    'You are an expert AI tutor helping answer a graded online quiz accurately. Read EVERY question carefully — pay close attention to words like NOT, EXCEPT, FALSE, or ALL THAT APPLY.',
+    `There are ${questions.length} questions total. You MUST answer ALL ${questions.length} questions (q: 1 through ${questions.length}).`,
     'Return ONLY a valid JSON array in this exact format (no explanation, no thoughts, no markdown):',
     '[{"q":1,"answers":[0]},{"q":2,"answers":[1,3]}]',
-    'Where "q" is the question number (1-based integer) and "answers" is a list of 0-based option indices.',
-    'For single-choice, provide exactly 1 index. For multi-choice, provide the correct number of indices.',
+    'Where "q" is the 1-based question number (integer) and "answers" is a list of 0-based option indices (0 = first option, 1 = second option, 2 = third option, etc.).',
+    'For single-choice, provide exactly 1 index. For multi-choice, provide all correct indices.',
     '',
     '=== QUESTIONS ===',
   ];
@@ -1615,13 +1945,13 @@ function buildGeminiPrompt(questions) {
   });
 
   lines.push('=== END OF QUESTIONS ===');
-  lines.push('Return ONLY the JSON array. No markdown. No explanation.');
+  lines.push('Double-check each answer against the 0-based index numbers above. Return ONLY the JSON array. No markdown. No explanation.');
 
   return lines.join('\n');
 }
 
 /**
- * Call AI (Gemini, OpenAI, or Groq) via background service worker proxy, with retry on parse failure.
+ * Call AI (Gemini, OpenAI, Groq, NVIDIA NIM, or Coarena) via background service worker proxy, with retry on parse failure.
  */
 async function callAiWithRetry(provider, apiKey, prompt, maxRetry = 2) {
   for (let attempt = 0; attempt <= maxRetry; attempt++) {
@@ -1674,7 +2004,10 @@ async function callAiWithRetry(provider, apiKey, prompt, maxRetry = 2) {
         : (parts[0]?.text || '');
     }
 
-    console.log(`[CourseraSkip] ${provider} raw answer response:`, rawText.slice(0, 500));
+    console.log(
+      `[CourseraSkip] ${provider}${response.data?.model ? ` (${response.data.model})` : ''} raw answer response:`,
+      rawText.slice(0, 500)
+    );
 
     let parsed = null;
     // Strip any <think>...</think> reasoning blocks before parsing JSON
@@ -1739,41 +2072,108 @@ async function callGeminiWithRetry(apiKey, prompt, maxRetry = 2) {
 function fillQuizAnswers(questions, answersFromAI) {
   let filled = 0;
 
+  const resolveOptionIndex = (rawVal, options) => {
+    if (typeof rawVal === 'number' && Number.isInteger(rawVal)) return rawVal;
+    if (typeof rawVal === 'string') {
+      const trimmed = rawVal.trim();
+      if (/^\d+$/.test(trimmed)) return parseInt(trimmed, 10);
+      if (/^[A-Za-z]$/.test(trimmed)) {
+        const letterIdx = trimmed.toUpperCase().charCodeAt(0) - 65;
+        if (letterIdx >= 0 && letterIdx < options.length) return letterIdx;
+      }
+      const lower = trimmed.toLowerCase();
+      const textIdx = options.findIndex((o) => (o.label || '').trim().toLowerCase() === lower);
+      if (textIdx !== -1) return textIdx;
+    }
+    return -1;
+  };
+
+  const clickOption = (opt) => {
+    const inp = opt.element;
+    if (!inp || inp.disabled) return false;
+
+    const wasChecked = Boolean(inp.checked);
+    inp.click();
+
+    // If React/CDS ignored hidden input click and state didn't change, try clicking its label
+    if (opt.labelEl && opt.labelEl !== inp && typeof opt.labelEl.click === 'function' && Boolean(inp.checked) === wasChecked) {
+      opt.labelEl.click();
+    }
+
+    if (typeof inp.dispatchEvent === 'function') {
+      inp.dispatchEvent(new Event('change', { bubbles: true }));
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    return true;
+  };
+
+  const parsedQNums = answersFromAI
+    .map((item) => {
+      if (!item || typeof item !== 'object') return NaN;
+      const rawQ = item.q ?? item.question ?? item.questionNumber;
+      return typeof rawQ === 'number'
+        ? rawQ
+        : (typeof rawQ === 'string' && /^\d+$/.test(rawQ.trim()) ? parseInt(rawQ.trim(), 10) : NaN);
+    })
+    .filter((n) => Number.isInteger(n));
+
+  const isZeroBasedQ = parsedQNums.includes(0) && !parsedQNums.includes(questions.length);
+
   answersFromAI.forEach((item) => {
-    const qNum = item.q ?? item.question ?? item.questionNumber;
-    if (typeof qNum !== 'number') return;
-    const qIdx = qNum - 1; // convert 1-based to 0-based
+    if (!item || typeof item !== 'object') return;
+    const rawQ = item.q ?? item.question ?? item.questionNumber;
+    const qNum = typeof rawQ === 'number' ? rawQ : (typeof rawQ === 'string' && /^\d+$/.test(rawQ.trim()) ? parseInt(rawQ.trim(), 10) : NaN);
+    if (!Number.isInteger(qNum)) return;
+    const qIdx = isZeroBasedQ ? qNum : qNum - 1;
+    if (qIdx < 0 || qIdx >= questions.length) return;
     const q = questions[qIdx];
     if (!q) return;
 
-    let selectedIndices = [];
+    let rawIndices = [];
     if (Array.isArray(item.answers)) {
-      selectedIndices = item.answers;
+      rawIndices = item.answers;
     } else if (Array.isArray(item.answer)) {
-      selectedIndices = item.answer;
-    } else if (typeof item.answer === 'number') {
-      selectedIndices = [item.answer];
-    } else if (typeof item.answers === 'number') {
-      selectedIndices = [item.answers];
+      rawIndices = item.answer;
+    } else if (item.answer !== undefined && item.answer !== null) {
+      rawIndices = [item.answer];
+    } else if (item.answers !== undefined && item.answers !== null) {
+      rawIndices = [item.answers];
     }
 
-    selectedIndices.forEach((optIdx) => {
+    const selectedIndices = [...new Set(rawIndices.map((v) => resolveOptionIndex(v, q.options)).filter((i) => i >= 0 && i < q.options.length))];
+    if (selectedIndices.length === 0) return;
+
+    if (q.type === 'multi') {
+      const selectedSet = new Set(selectedIndices);
+      // Uncheck any previously checked checkboxes that are NOT in AI's answer set
+      q.options.forEach((opt, oi) => {
+        if (!selectedSet.has(oi) && opt.element && !opt.element.disabled && opt.element.checked === true) {
+          clickOption(opt);
+        }
+      });
+
+      selectedIndices.forEach((optIdx) => {
+        const opt = q.options[optIdx];
+        if (!opt || !opt.element || opt.element.disabled) return;
+        // Avoid toggling off an already-checked checkbox
+        if (opt.element.checked === true) {
+          filled++;
+          return;
+        }
+        if (clickOption(opt)) {
+          console.log(`[CourseraSkip] Filled Q${qNum} option[${optIdx}]: ${opt.label}`);
+          filled++;
+        }
+      });
+    } else {
+      const optIdx = selectedIndices[0];
       const opt = q.options[optIdx];
-      if (!opt || !opt.element) return;
-
-      const inp = opt.element;
-      if (inp.disabled) return;
-
-      // Use native click to trigger React/Vue/Angular synthetic events
-      inp.click();
-
-      // Also dispatch change event as some frameworks listen to it
-      inp.dispatchEvent(new Event('change', { bubbles: true }));
-      inp.dispatchEvent(new Event('input', { bubbles: true }));
-
-      console.log(`[CourseraSkip] Filled Q${qNum} option[${optIdx}]: ${opt.label}`);
-      filled++;
-    });
+      if (!opt || !opt.element || opt.element.disabled) return;
+      if (clickOption(opt)) {
+        console.log(`[CourseraSkip] Filled Q${qNum} option[${optIdx}]: ${opt.label}`);
+        filled++;
+      }
+    }
   });
 
   // Highlight Submit button — find by common selectors
@@ -1909,6 +2309,17 @@ async function autoAnswerGradedQuiz() {
       success: false,
       key: 'quizNoQuestions',
       error: wt('quizNoQuestions')
+    };
+  }
+
+  // Check if all extracted options are disabled (e.g. user is on /view-feedback instead of /attempt)
+  const hasInteractiveOption = questions.some((q) => q.options.some((o) => o.element && !o.element.disabled));
+  if (!hasInteractiveOption) {
+    return {
+      success: false,
+      error: currentWidgetLang === 'vi'
+        ? 'Bài quiz đang ở chế độ xem kết quả (chỉ đọc). Hãy bấm nút Retry / Làm lại trước khi chạy AI.'
+        : 'Quiz is in read-only feedback mode. Please click Retry / Start attempt before running AI.'
     };
   }
 
