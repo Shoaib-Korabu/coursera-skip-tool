@@ -36,7 +36,7 @@
 | **Complete All Video &amp; Reading** | Bulk-completes every video and reading in the course (with a confirmation prompt first). |
 | **Complete All Discussions** | Posts a reply on each discussion prompt, skips ones it already posted, and reports exactly why any item failed. |
 | **Auto Grade Peer Review** | Fills in a peer review's rubric and comments. You review it and submit it yourself. |
-| **AI Auto-Answer Quiz** *(optional)* | Sends the quiz questions to an AI provider using **your own API key** (Gemini, OpenAI, Groq or NVIDIA NIM), selects the answers and highlights Submit. You verify, accept the Honor Code and submit yourself. |
+| **AI Auto-Answer Quiz** *(optional)* | Sends the quiz questions to an AI provider using **your own API key** (Gemini, OpenAI, Groq, NVIDIA NIM or Coarena), selects the answers and highlights Submit. You verify, accept the Honor Code and submit yourself. |
 | **Floating widget + popup** | The same actions are available from a draggable in-page widget and from the toolbar popup. |
 | **English / Vietnamese** | One-click language switch. |
 

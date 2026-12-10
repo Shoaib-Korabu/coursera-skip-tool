@@ -1544,6 +1544,173 @@ async function runTests() {
     passedCount++;
   }
 
+  // TC-29: Coarena provider & auto-routing for coa_ keys
+  {
+    totalCount++;
+    console.log('TC-29: Coarena provider & auto-routing for coa_ keys...');
+    const sb = createSandbox('https://www.coursera.org/learn/iot/assignment-submission/test/quiz/attempt');
+
+    let calledProvider = null;
+    let calledApiKey = null;
+    const fakeConfig = {
+      provider: 'openai',
+      keys: {
+        gemini: null,
+        openai: 'coa_test_key_saved_under_openai',
+        groq: null,
+        nvidia: null,
+        coarena: null
+      }
+    };
+
+    sb.chrome.runtime.sendMessage = (msg, callback) => {
+      if (msg.action === 'getAiConfig') {
+        callback(fakeConfig);
+      } else if (msg.action === 'callAiApi') {
+        calledProvider = msg.provider;
+        calledApiKey = msg.apiKey;
+        callback({
+          ok: true,
+          data: {
+            text: '[{"q":1,"answers":[0]}]',
+            model: 'gemini-3-8-flash'
+          }
+        });
+      }
+    };
+
+    const form = new HTMLElement('FORM');
+    form.setAttribute('data-testid', 'question-form');
+    const p = new HTMLElement('P');
+    p.textContent = 'Which layer handles IP addressing?';
+    const radio1 = new HTMLInputElement('radio');
+    radio1.value = 'Network';
+    const label1 = new HTMLElement('LABEL');
+    label1.textContent = 'Network';
+    label1.appendChild(radio1);
+    const radio2 = new HTMLInputElement('radio');
+    radio2.value = 'Physical';
+    const label2 = new HTMLElement('LABEL');
+    label2.textContent = 'Physical';
+    label2.appendChild(radio2);
+    form.appendChild(p);
+    form.appendChild(label1);
+    form.appendChild(label2);
+    sb.document.body.appendChild(form);
+
+    const result = await vm.runInContext('autoAnswerGradedQuiz()', sb);
+    assert.strictEqual(result.success, true, 'Should succeed with coa_ key');
+    assert.strictEqual(calledProvider, 'coarena', 'Should auto-route coa_ key to coarena provider');
+    assert.strictEqual(calledApiKey, 'coa_test_key_saved_under_openai');
+    assert.strictEqual(radio1.checked, true, 'Option index 0 (Network) should be selected');
+
+    console.log('  -> PASS: coa_ key auto-routed to Coarena and quiz answered\n');
+    passedCount++;
+  }
+
+  // TC-30: background.js Coarena proxy, setAiKey auto-routing, and 402 fallback to free model
+  {
+    totalCount++;
+    console.log('TC-30: background.js Coarena proxy, setAiKey auto-routing, and 402 fallback...');
+    const bgCode = fs.readFileSync(path.join(__dirname, 'background.js'), 'utf8');
+    let bgListener = null;
+    const storageData = {};
+    const triedModels = [];
+
+    const bgSandbox = {
+      console,
+      fetch: async (url, opts) => {
+        if (url === 'https://coarena.ai/api/v1/models') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              data: [
+                { id: 'claude-fable-5' },
+                { id: 'gemini-3-8-flash' },
+                { id: 'deepseek-v4-1-flash-1017' }
+              ]
+            })
+          };
+        }
+        if (url === 'https://coarena.ai/api/v1/chat/completions') {
+          const body = JSON.parse(opts.body);
+          triedModels.push(body.model);
+          assert.strictEqual(opts.headers.Authorization, 'Bearer coa_demo123456');
+          // Simulate first model returning 402 credits required, second succeeding
+          if (triedModels.length === 1) {
+            return {
+              ok: false,
+              status: 402,
+              text: async () => '{"error":{"message":"Credits required"}}'
+            };
+          }
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              choices: [
+                {
+                  message: {
+                    content: '[{"q":1,"answers":[2]}]'
+                  }
+                }
+              ]
+            })
+          };
+        }
+        throw new Error('Unexpected URL: ' + url);
+      },
+      chrome: {
+        runtime: {
+          onMessage: {
+            addListener: (fn) => { bgListener = fn; }
+          }
+        },
+        storage: {
+          local: {
+            get: (keys, cb) => {
+              const out = {};
+              keys.forEach((k) => { if (k in storageData) out[k] = storageData[k]; });
+              cb(out);
+            },
+            set: (obj, cb) => {
+              Object.assign(storageData, obj);
+              if (cb) cb();
+            },
+            remove: (keys, cb) => {
+              keys.forEach((k) => delete storageData[k]);
+              if (cb) cb();
+            }
+          }
+        }
+      }
+    };
+
+    vm.createContext(bgSandbox);
+    vm.runInContext(bgCode, bgSandbox);
+
+    // 1. Saving a coa_ key even with provider="gemini" routes to coarenaApiKey & aiProvider="coarena"
+    const saveRes = await new Promise((resolve) => {
+      bgListener({ action: 'setAiKey', provider: 'gemini', key: 'coa_demo123456' }, {}, resolve);
+    });
+    assert.strictEqual(saveRes.ok, true);
+    assert.strictEqual(saveRes.provider, 'coarena');
+    assert.strictEqual(storageData.coarenaApiKey, 'coa_demo123456');
+    assert.strictEqual(storageData.aiProvider, 'coarena');
+
+    // 2. Calling callAiApi with coa_ key hits coarena.ai/api/v1/chat/completions and falls back on 402
+    const apiRes = await new Promise((resolve) => {
+      bgListener({ action: 'callAiApi', provider: 'gemini', apiKey: 'coa_demo123456', prompt: 'Q1...' }, {}, resolve);
+    });
+    assert.strictEqual(apiRes.ok, true);
+    assert.strictEqual(apiRes.data.text, '[{"q":1,"answers":[2]}]');
+    assert.deepEqual(triedModels, ['gemini-3-8-flash', 'deepseek-v4-1-flash-1017']);
+
+    console.log('  -> PASS: background.js routes Coarena calls and falls back cleanly on 402\n');
+    passedCount++;
+  }
+
   console.log('====================================================');
   console.log(`RESULTS: ${passedCount} / ${totalCount} TESTS PASSED!`);
   console.log('====================================================');

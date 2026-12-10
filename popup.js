@@ -65,7 +65,7 @@ const I18N = {
     notLoggedIn: 'Please sign in to Coursera first.',
     noItemsFound: 'No eligible lessons found in this course.',
     unknownError: 'An error occurred. Check Console (F12).',
-    settingsTitle: 'AI Settings (Gemini / GPT / Groq / NVIDIA)',
+    settingsTitle: 'AI Settings (5 Providers)',
     apiKeyLabel: 'API Key',
     apiKeySave: 'Save',
     apiKeySaved: 'API key saved successfully!',
@@ -154,7 +154,7 @@ const I18N = {
     notLoggedIn: 'Vui lòng đăng nhập Coursera trước.',
     noItemsFound: 'Không tìm thấy bài học phù hợp trong khóa học.',
     unknownError: 'Đã xảy ra lỗi. Kiểm tra Console (F12).',
-    settingsTitle: 'Cài đặt AI (Gemini / GPT / Groq / NVIDIA)',
+    settingsTitle: 'Cài đặt AI (5 Providers)',
     apiKeyLabel: 'API Key',
     apiKeySave: 'Lưu',
     apiKeySaved: 'Đã lưu API key thành công!',
@@ -217,6 +217,15 @@ const AI_PROVIDERS = {
     labelEn: 'NVIDIA NIM API Key',
     hintVi: 'Lấy key miễn phí tại NVIDIA Build (build.nvidia.com)',
     hintEn: 'Get a free key at NVIDIA Build (build.nvidia.com)',
+  },
+  coarena: {
+    id: 'coarena',
+    name: 'Coarena',
+    placeholder: 'coa_...',
+    labelVi: 'Coarena API Key',
+    labelEn: 'Coarena API Key',
+    hintVi: 'Lấy key miễn phí tại Coarena (coarena.ai/account/api/keys)',
+    hintEn: 'Get a free key at Coarena (coarena.ai/account/api/keys)',
   },
 };
 
@@ -1138,6 +1147,9 @@ function handlePopupSaveKey() {
   if (key.startsWith('nvapi-')) {
     prov = 'nvidia';
     currentPopupProvider = 'nvidia';
+  } else if (key.startsWith('coa_')) {
+    prov = 'coarena';
+    currentPopupProvider = 'coarena';
   }
   chrome.runtime.sendMessage({ action: 'setAiKey', provider: prov, key }, (res) => {
     if (res && res.ok) {

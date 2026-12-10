@@ -1895,9 +1895,11 @@ async function autoAnswerGradedQuiz() {
     };
   }
 
-  // If user previously saved an NVIDIA NIM key (nvapi-...) under OpenAI or another tab, route it to NVIDIA automatically
+  // If user previously saved an NVIDIA NIM (nvapi-...) or Coarena (coa_...) key under another tab, route it automatically
   if (apiKey.trim().startsWith('nvapi-') && activeProvider !== 'nvidia') {
     activeProvider = 'nvidia';
+  } else if (apiKey.trim().startsWith('coa_') && activeProvider !== 'coarena') {
+    activeProvider = 'coarena';
   }
 
   // 2. Extract questions
@@ -1985,6 +1987,16 @@ const AI_PROVIDERS = {
     hintEn: 'Get a free key at NVIDIA Build (build.nvidia.com)',
     url: 'https://build.nvidia.com',
   },
+  coarena: {
+    id: 'coarena',
+    name: 'Coarena',
+    placeholder: 'coa_...',
+    labelVi: 'Coarena API Key',
+    labelEn: 'Coarena API Key',
+    hintVi: 'Lấy key miễn phí tại Coarena (coarena.ai/account/api/keys)',
+    hintEn: 'Get a free key at Coarena (coarena.ai/account/api/keys)',
+    url: 'https://coarena.ai/account/api/keys',
+  },
 };
 
 let currentWidgetProvider = null;
@@ -2046,7 +2058,7 @@ const WIDGET_I18N = {
     btnAlreadyRated: 'Đã đánh giá',
     btnReloadCoursera: 'Tải lại trang',
     ratingThankYou: 'Cảm ơn bạn đã luôn ủng hộ tiện ích!',
-    settingsTitle: 'Cài đặt AI (Gemini / GPT / Groq / NVIDIA)',
+    settingsTitle: 'Cài đặt AI (5 Providers)',
     apiKeyLabel: 'API Key',
     apiKeySave: 'Lưu',
     apiKeySaved: 'Đã lưu API key thành công!',
@@ -2130,7 +2142,7 @@ const WIDGET_I18N = {
     btnAlreadyRated: 'Already Rated',
     btnReloadCoursera: 'Reload Page',
     ratingThankYou: 'Thank you for your support!',
-    settingsTitle: 'AI Settings (Gemini / GPT / Groq / NVIDIA)',
+    settingsTitle: 'AI Settings (5 Providers)',
     apiKeyLabel: 'API Key',
     apiKeySave: 'Save',
     apiKeySaved: 'API key saved successfully!',
@@ -3219,20 +3231,22 @@ function initFloatingWidget() {
     }
     .cs-provider-tabs {
       display: flex;
-      gap: 4px;
+      flex-wrap: wrap;
+      gap: 3px;
       background: rgba(30, 41, 59, 0.7);
       padding: 3px;
       border-radius: 8px;
       border: 1px solid rgba(255, 255, 255, 0.08);
     }
     .cs-provider-tab {
-      flex: 1;
-      padding: 5px 4px;
+      flex: 1 1 auto;
+      min-width: 0;
+      padding: 5px 2px;
       background: transparent;
       border: 1px solid transparent;
       border-radius: 6px;
       color: #94a3b8;
-      font-size: 10px;
+      font-size: 9.5px;
       font-weight: 600;
       cursor: pointer;
       display: flex;
@@ -3534,7 +3548,7 @@ function initFloatingWidget() {
         <!-- Settings Panel (hidden by default) -->
         <div class="cs-settings" id="cs-settings" style="display: none;">
           <div class="cs-settings-header">
-            <span class="cs-settings-title" id="cs-settings-title">Cài đặt AI (Gemini / GPT / Groq / NVIDIA)</span>
+            <span class="cs-settings-title" id="cs-settings-title">Cài đặt AI (5 Providers)</span>
             <span class="cs-key-status-badge empty" id="cs-key-status-badge">○ Chưa có key</span>
           </div>
 
@@ -3544,6 +3558,7 @@ function initFloatingWidget() {
             <button type="button" class="cs-provider-tab" data-provider="openai">OpenAI</button>
             <button type="button" class="cs-provider-tab" data-provider="groq">Groq</button>
             <button type="button" class="cs-provider-tab" data-provider="nvidia">NVIDIA</button>
+            <button type="button" class="cs-provider-tab" data-provider="coarena">Coarena</button>
           </div>
 
           <div class="cs-input-group">
@@ -3836,6 +3851,9 @@ function initFloatingWidget() {
     if (key.startsWith('nvapi-')) {
       provider = 'nvidia';
       currentWidgetProvider = 'nvidia';
+    } else if (key.startsWith('coa_')) {
+      provider = 'coarena';
+      currentWidgetProvider = 'coarena';
     }
     const provName = AI_PROVIDERS[provider]?.name || provider;
 

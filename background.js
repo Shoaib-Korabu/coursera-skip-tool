@@ -16,36 +16,43 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   // Multi-Provider AI Configuration & Key Management
   if (message.action === 'getAiConfig') {
-    chrome.storage.local.get(['aiProvider', 'geminiApiKey', 'openaiApiKey', 'groqApiKey', 'nvidiaApiKey'], (data) => {
-      const provider = data.aiProvider || 'gemini';
-      const keys = {
-        gemini: data.geminiApiKey || null,
-        openai: data.openaiApiKey || null,
-        groq: data.groqApiKey || null,
-        nvidia: data.nvidiaApiKey || null,
-      };
-      sendResponse({
-        provider,
-        activeProvider: provider,
-        keys,
-        apiKey: keys[provider] || null,
-      });
-    });
+    chrome.storage.local.get(
+      ['aiProvider', 'geminiApiKey', 'openaiApiKey', 'groqApiKey', 'nvidiaApiKey', 'coarenaApiKey'],
+      (data) => {
+        const provider = data.aiProvider || 'gemini';
+        const keys = {
+          gemini: data.geminiApiKey || null,
+          openai: data.openaiApiKey || null,
+          groq: data.groqApiKey || null,
+          nvidia: data.nvidiaApiKey || null,
+          coarena: data.coarenaApiKey || null,
+        };
+        sendResponse({
+          provider,
+          activeProvider: provider,
+          keys,
+          apiKey: keys[provider] || null,
+        });
+      }
+    );
     return true;
   }
 
   if (message.action === 'setAiKey') {
     let { provider, key } = message;
     const trimmedKey = key ? key.trim() : '';
-    // Auto-route NVIDIA NIM keys (nvapi-...) even if pasted under another tab
+    // Auto-route NVIDIA NIM (nvapi-...) and Coarena (coa_...) keys even if pasted under another tab
     if (trimmedKey.startsWith('nvapi-')) {
       provider = 'nvidia';
+    } else if (trimmedKey.startsWith('coa_')) {
+      provider = 'coarena';
     }
     const propMap = {
       gemini: 'geminiApiKey',
       openai: 'openaiApiKey',
       groq: 'groqApiKey',
       nvidia: 'nvidiaApiKey',
+      coarena: 'coarenaApiKey',
     };
     const prop = propMap[provider] || 'geminiApiKey';
     if (!trimmedKey) {
@@ -77,6 +84,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       openai: 'openaiApiKey',
       groq: 'groqApiKey',
       nvidia: 'nvidiaApiKey',
+      coarena: 'coarenaApiKey',
     };
     const prop = propMap[provider] || 'geminiApiKey';
     chrome.storage.local.remove([prop], () => {
@@ -113,7 +121,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 
-  // Unified AI Proxy: routes to Gemini, OpenAI, Groq, or NVIDIA NIM
+  // Unified AI Proxy: routes to Gemini, OpenAI, Groq, NVIDIA NIM, or Coarena
   if (message.action === 'callAiApi') {
     const { provider = 'gemini', apiKey, prompt } = message;
     if (!apiKey) {
@@ -122,9 +130,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
 
     const trimmedKey = apiKey.trim();
-    const effectiveProvider = trimmedKey.startsWith('nvapi-') ? 'nvidia' : provider;
+    const effectiveProvider = trimmedKey.startsWith('nvapi-')
+      ? 'nvidia'
+      : (trimmedKey.startsWith('coa_') ? 'coarena' : provider);
 
-    if (effectiveProvider === 'nvidia') {
+    if (effectiveProvider === 'coarena') {
+      callCoarenaProxy(trimmedKey, prompt).then(sendResponse);
+    } else if (effectiveProvider === 'nvidia') {
       callNvidiaProxy(trimmedKey, prompt).then(sendResponse);
     } else if (effectiveProvider === 'openai') {
       callOpenAiProxy(trimmedKey, prompt).then(sendResponse);
@@ -555,4 +567,177 @@ async function callNvidiaProxy(apiKey, prompt) {
 
   return await tryCallNvidia(0, true);
 }
+
+async function getCoarenaCandidateModels(apiKey) {
+  const priorityModels = [
+    'gemini-3-8-flash',
+    'gpt-6-luna',
+    'deepseek-v4-1-flash-1017',
+    'ergo-1-0',
+    'glm-5-3-flash',
+    'minimax-m3-1-flash',
+    'qwen3-8-2-4t-a95b',
+    'claude-fable-5',
+    'claude-fable-5-2',
+    'claude-haiku-5-5',
+    'gemini-4-carbon',
+    'gpt-6-1-terra',
+  ];
+
+  try {
+    const r = await fetch('https://coarena.ai/api/v1/models', {
+      method: 'GET',
+      headers: {
+        'Accept': 'application/json',
+        'Authorization': `Bearer ${apiKey}`,
+      },
+    });
+
+    if (!r.ok) return priorityModels;
+
+    const data = await r.json();
+    const rawList = Array.isArray(data?.data) ? data.data : (Array.isArray(data) ? data : []);
+
+    const isExcluded = (id) =>
+      /embed|rerank|whisper|tts|audio|image|flux|diffusion|moderation/i.test(id);
+
+    const validModels = rawList.filter((m) => typeof m?.id === 'string' && m.id && !isExcluded(m.id));
+    if (validModels.length === 0) return priorityModels;
+
+    const ordered = [];
+    const seen = new Set();
+    const addModel = (id) => {
+      if (id && !seen.has(id)) {
+        seen.add(id);
+        ordered.push(id);
+      }
+    };
+
+    const availableIds = new Set(validModels.map((m) => m.id));
+
+    // 1. If catalog flags free models explicitly, prioritize them first (respecting priority order)
+    const freeIds = validModels.filter((m) => m.free === true).map((m) => m.id);
+    for (const m of priorityModels) {
+      if (freeIds.includes(m)) addModel(m);
+    }
+    for (const m of freeIds) {
+      addModel(m);
+    }
+
+    // 2. Add priority models present in the live catalog
+    for (const m of priorityModels) {
+      if (availableIds.has(m)) addModel(m);
+    }
+
+    // 3. Add remaining catalog models as fallbacks
+    for (const m of validModels.slice(0, 12)) {
+      addModel(m.id);
+    }
+
+    return ordered.length > 0 ? ordered : priorityModels;
+  } catch (_) {
+    return priorityModels;
+  }
+}
+
+async function callCoarenaProxy(apiKey, prompt) {
+  const candidateModels = await getCoarenaCandidateModels(apiKey);
+
+  async function tryCallCoarena(modelIndex = 0, withTemperature = true) {
+    if (modelIndex >= candidateModels.length) {
+      return {
+        ok: false,
+        error: 'Không tìm thấy model khả dụng trên Coarena cho tài khoản này. Vui lòng kiểm tra lại API key hoặc hạn mức tại coarena.ai.',
+      };
+    }
+
+    const model = candidateModels[modelIndex];
+    const endpoint = 'https://coarena.ai/api/v1/chat/completions';
+
+    const payload = {
+      model,
+      messages: [
+        {
+          role: 'system',
+          content: 'You are an AI assistant helping answer a graded online quiz. Return ONLY a valid JSON array of answers in this exact format: [{"q":1,"answers":[0]}]. Do not include markdown code block syntax. Do not include any explanations.',
+        },
+        { role: 'user', content: prompt },
+      ],
+      stream: false,
+    };
+
+    if (withTemperature) {
+      payload.temperature = 0.1;
+    }
+
+    try {
+      const r = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Accept': 'application/json',
+          'Authorization': `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify(payload),
+      });
+
+      // Some reasoning models reject temperature with 400/422: retry same model without temperature
+      if ((r.status === 400 || r.status === 422) && withTemperature) {
+        return await tryCallCoarena(modelIndex, false);
+      }
+
+      if (r.status === 401) {
+        return { ok: false, error: 'API Key Coarena không hợp lệ hoặc đã hết hạn (coarena.ai/account/api/keys).' };
+      }
+
+      // 402 (credits required), 403 (not in free tier), 404, 400/422, or 5xx -> fallback to next model
+      if (
+        (r.status === 402 || r.status === 403 || r.status === 404 || r.status === 400 || r.status === 422 || r.status >= 500) &&
+        modelIndex + 1 < candidateModels.length
+      ) {
+        return await tryCallCoarena(modelIndex + 1, true);
+      }
+
+      if (!r.ok) {
+        const t = await r.text();
+        if (r.status === 429) {
+          if (/insufficient_quota|daily|limit/i.test(t)) {
+            return { ok: false, error: 'Coarena đã hết hạn mức miễn phí hôm nay (reset lúc 00:00 UTC).' };
+          }
+          return { ok: false, error: 'Coarena rate limit (30 req/min). Vui lòng thử lại sau vài giây.' };
+        }
+        if (r.status === 402 || r.status === 403) {
+          return { ok: false, error: 'Model Coarena yêu cầu credits hoặc không nằm trong gói miễn phí.' };
+        }
+        return { ok: false, error: `Coarena HTTP ${r.status}: ${t.slice(0, 200)}` };
+      }
+
+      const data = await r.json();
+      const msg = data?.choices?.[0]?.message || {};
+      let content = '';
+      if (typeof msg.content === 'string') {
+        content = msg.content;
+      } else if (Array.isArray(msg.content)) {
+        content = msg.content
+          .map((part) => (typeof part === 'string' ? part : (part?.text || '')))
+          .join('');
+      }
+      if (content.includes('</think>')) {
+        content = content.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+      }
+      if (!content.trim() && typeof msg.reasoning_content === 'string') {
+        content = msg.reasoning_content;
+      }
+      return { ok: true, data: { text: content, raw: data, model } };
+    } catch (err) {
+      if (modelIndex + 1 < candidateModels.length) {
+        return await tryCallCoarena(modelIndex + 1, true);
+      }
+      return { ok: false, error: `Coarena error: ${err.message}` };
+    }
+  }
+
+  return await tryCallCoarena(0, true);
+}
+
 
